@@ -1,6 +1,7 @@
 """调查固定实拍中前景 PSNR 低于 19 dB 的车辆，并逐帧比较冻结的新模型。"""
 
 import argparse
+import os
 from collections import Counter
 import hashlib
 import json
@@ -18,6 +19,7 @@ from .overview import GROUP_NAMES, paired_photometry, reviewed_group
 from .photometry import direct_source, score_direct
 from .placement import check_placement
 from ..library import write_json
+from ..workspace import HISTORY, bound_input, digest, vehicle
 
 
 SCREEN_DB = 19.0
@@ -37,10 +39,17 @@ def baseline(root, study, cases, gpu):
     records = []
     for case in cases:
         key = case["capture_key"]
-        source = root / key
+        car = vehicle(root, key)
+        source = car / HISTORY / "首轮"
+        prepared = bound_input(
+            car,
+            (case.get("verified_baseline") or read(source / "direct/training.json"))[
+                "prepared_manifest_sha256"
+            ],
+        )
         legacy = read(source / "evaluation" / "metrics.json")
         result = score_direct(
-            source / "prepared", source / "direct", list(legacy["per_frame"]), gpu
+            prepared, source / "direct", list(legacy["per_frame"]), gpu
         )
         for frame, measured in result["per_frame"].items():
             old = legacy["per_frame"][frame]["direct"]
@@ -57,7 +66,7 @@ def baseline(root, study, cases, gpu):
         fit = read(source / "direct" / "training.json")
         review_ids = [r["frame"] for r in fit["training_review"]]
         _, reviewed = direct_source(
-            source / "prepared",
+            prepared,
             source / "direct",
             review_ids,
             gpu,
@@ -66,7 +75,7 @@ def baseline(root, study, cases, gpu):
         result["training_review_rescored"] = {
             v.frame_id: dict(mask_source=v.mask_source, **m) for v, _, _, m in reviewed
         }
-        area = study / key / "evaluation"
+        area = car / HISTORY / "低分复验/evaluation"
         area.mkdir(parents=True, exist_ok=True)
         write_json(area / "baseline.json", result)
     weak = [r for r in records if r["foreground_psnr_db"] < SCREEN_DB]
@@ -201,11 +210,17 @@ def frame_panel(frames, folder):
 
 def compare_candidate(root, study, case, new_prepared, gpu):
     key = case["capture_key"]
-    src, dest = root / key, study / key
+    car = vehicle(root, key)
+    src, dest = car / HISTORY / "首轮", car / HISTORY / "低分复验"
     folder = dest / "evaluation"
     baseline_record = read(folder / "baseline.json")
     frame_ids = list(baseline_record["per_frame"])
-    frozen = src / "prepared"
+    frozen = bound_input(
+        car,
+        (case.get("verified_baseline") or read(src / "direct/training.json"))[
+            "prepared_manifest_sha256"
+        ],
+    )
     if new_prepared is None:
         new_prepared = (
             dest / "prepared" if (dest / "prepared/capture.json").is_file() else frozen
@@ -352,7 +367,9 @@ def low_frame_sheet(study, weak, frame_order, *, panels=None, filename="low_view
         path = (
             panels[key]
             if panels is not None
-            else study / key / "evaluation" / "comparison.jpg"
+            else vehicle(study.parents[1], key)
+            / HISTORY
+            / "低分复验/evaluation/comparison.jpg"
         )
         with Image.open(path) as panel:
             crop_top = 31 + idx * 408 + 226
@@ -368,8 +385,15 @@ def report(root, study, cases):
     vehicles, frames, same_capture = [], [], []
     for case in sorted(cases, key=lambda c: list(GROUP_NAMES).index(c["body_group"])):
         group, key = case["body_group"], case["capture_key"]
-        source = root / key
-        area = study / key / "evaluation"
+        car = vehicle(root, key)
+        source = car / HISTORY / "首轮"
+        prepared = bound_input(
+            car,
+            (case.get("verified_baseline") or read(source / "direct/training.json"))[
+                "prepared_manifest_sha256"
+            ],
+        )
+        area = car / HISTORY / "低分复验/evaluation"
         baseline_record = read(area / "baseline.json")
         frame_ids = list(baseline_record["per_frame"])
         optimize = any(
@@ -378,10 +402,12 @@ def report(root, study, cases):
         )
         if optimize:
             doc = read(area / "comparison.json")
-            fit_bytes = (study / key / "direct" / "training.json").read_bytes()
-            prepared_bytes = (
-                Path(doc["candidate_prepared"]) / "capture.json"
-            ).read_bytes()
+            fit_bytes = (car / HISTORY / "低分复验/direct/training.json").read_bytes()
+            expected = doc["candidate"]["prepared_manifest_sha256"]
+            candidate = Path(doc["candidate_prepared"]) / "capture.json"
+            if not candidate.is_file() or digest(candidate) != expected:
+                candidate = bound_input(car, expected) / "capture.json"
+            prepared_bytes = candidate.read_bytes()
             if (
                 doc["baseline"]["training_report_sha256"]
                 != baseline_record["training_report_sha256"]
@@ -408,7 +434,7 @@ def report(root, study, cases):
                 raise ValueError(
                     f"The report is bound to a different frozen decision for {group}"
                 )
-            relative = str((area / "comparison.jpg").relative_to(study))
+            relative = os.path.relpath(area / "comparison.jpg", study)
         else:
             placement = read(source / "direct" / "placement.json")
             after = baseline_record
@@ -416,8 +442,8 @@ def report(root, study, cases):
                 dict(frame=f, baseline=m, candidate=m)
                 for f, m in baseline_record["per_frame"].items()
             ]
-            relative = "../" + key + "/evaluation/comparison.jpg"
-        max_gap, camera_support = camera_coverage(source / "prepared")
+            relative = os.path.relpath(source / "evaluation/comparison.jpg", study)
+        max_gap, camera_support = camera_coverage(prepared)
         for r in rows:
             r.update(group=group, capture_key=key)
             r["original_training_camera_support"] = camera_support[r["frame"]]
@@ -646,7 +672,11 @@ def report(root, study, cases):
         ("three_wheeler", "curtain", "三轮车雨帘的透明面中可见环境和反光"),
     ]
     for group, name, evidence in regions:
-        area = study / selection["cases"][group]["capture_key"] / "evaluation"
+        area = (
+            vehicle(root, selection["cases"][group]["capture_key"])
+            / HISTORY
+            / "低分复验/evaluation"
+        )
         path = area / f"{name}_audit.json"
         if not path.is_file():
             continue
@@ -657,11 +687,11 @@ def report(root, study, cases):
             details.append(
                 f"{frame} 帧占前景面积 {100 * values['share_of_foreground_pixels']:.1f}%，占该帧前景平方误差的比例由 {100 * values['share_of_total_foreground_sse']:.1f}% 变为 {100 * new['share_of_total_foreground_sse']:.1f}%"
             )
-        photo = quote(str((area / f"{name}_regions.jpg").relative_to(study)))
+        photo = quote(os.path.relpath(area / f"{name}_regions.jpg", study))
         info.extend(
             [
                 "",
-                f"{evidence}。在独立实拍上圈出可辨认的内部区域后，按原计分方式测量。{'。'.join(details)}。这些比例说明误差所在位置，几何、纹理和视角效应均可能有贡献。[实拍标记]({photo}) · [逐帧像素与误差]({quote(str(path.relative_to(study)))})",
+                f"{evidence}。在独立实拍上圈出可辨认的内部区域后，按原计分方式测量。{'。'.join(details)}。这些比例说明误差所在位置，几何、纹理和视角效应均可能有贡献。[实拍标记]({photo}) · [逐帧像素与误差]({quote(os.path.relpath(path, study))})",
             ]
         )
     info.extend(
@@ -736,8 +766,8 @@ def main():
     args = parser.parse_args()
     cv2.setNumThreads(1)
     root = args.root.resolve()
-    study = root / "psnr19"
-    cases = read(root / "representatives.json")["cases"]
+    study = root / "generalization/低分复验"
+    cases = read(root / "generalization/首轮汇总/representatives.json")["cases"]
     if args.action == "baseline":
         baseline(root, study, cases, args.gpu)
     elif args.action == "candidate":

@@ -1,10 +1,26 @@
 # VehicleGS 车辆资产建库
 
-VehicleGS 从 3DRealCar 环绕实拍数据建立供 RoadSceneGS 场景重建使用的车辆高斯资产库。先判断已有资产能否直接替换候选车辆，缺少合适代表时才进入单车重建。现有 110 辆合格的 3DRealCar 压缩资产作为初始代表。
+VehicleGS 将 3DRealCar 每次环绕采集的实拍 RGB、测距深度和相机位姿独立拟合为一个车辆高斯资产。全库任务遍历所有分卷，包括与既有 110 个紧凑资产同源的采集。分类、实例掩码、训练、验收和登记均可在本地离线执行。
+
+## 全量离线建库
+
+在 RoadSceneGS 容器中只读挂载原始数据集，读写挂载资产库和项目。进入项目 Pixi 环境后，从 `submodules/VehicleGS` 运行以下命令。两张卡各处理一辆车，省略 `--capture` 时遍历全部采集。重复运行会核对本次来源、训练配置及已发布包并恢复进度。
+
+```bash
+python -m vehiclegs build --gpus 0 1
+```
+
+新采集先用原始 RGB 核对官方参考照片，将部件边界与实拍边缘对齐，再选择三个不同方向的留出视角，并隔离每个视角前后各两张配对图。程序用其余照片的跨帧特征估计相机轨迹，用训练侧实测深度确定米制尺度。官方部件图、本地语义模型、SAM 和多视角几何共同确定目标轮廓。对于仍有大块邻车粘连或主体缺失且能定位冲突区域的训练帧，程序记录帧号与依据，用保留帧重新生成掩码、点云和权重。[单车准备与训练](vehiclegs/reconstruction/README.md#自动采集的相机校正与训练帧排除)
+
+对车身长轴的两端，使用已目视认可车辆的训练照片学习正反外观，记录按整车留一验证的结果、两端见证与本车分数。缺少可信正反证据时记录纵向符号待核。自动建库采用覆盖完整视幅的轮廓配方。既有 20 辆直接使用已认可的训练输入、留出划分及各自配方，分别从头拟合。 指定采集另有复核过的训练输入时，建库按完整采集键读取 `build/reviewed_inputs/<分卷>/<采集名>/review.json`，核对输入清单的来源及摘要后复用其轮廓、留出划分和配方。
+
+每车目录 `/data/vehicle_assets/realcar3d/<采集名>/` 保存 `gs.pth`、`wlh.json`、`report.json`、`validation_views.json` 和 `comparison.jpg`。与既有资产同名或采集名跨卷重复时追加 `__分卷名`。单车报告给出采集键、训练帧、配置、坐标、权重绑定和放置结果。独立留出按原相机逐帧测量轮廓 IoU、前景 PSNR 和有效深度误差。自动生成的留出轮廓只作诊断。乘用车另做八方向回读，检查车身外的大块离体轮廓。通过适用的视角检查、朝向有证据、车型已映射且 ME 放置成功的资产登记在 `catalog.json` 的 `assets`，其余可回读资产登记在 `candidate_assets`。[实拍验收](vehiclegs/evaluation/README.md)
+
+全库进度见资产库的 `build/summary.json`，指定采集的执行结果见 `build/selection.json`。全库结束后 `build/results.json` 按采集键汇总结果。每个采集键在 `build/records/` 下有单独的状态或失败原因，明细日志在 `build/logs/`。两卡临时文件位于同盘 `build/staging/`。资产回读、目录发布及清单登记完成后回收单车临时资料。
 
 ## 仓库架构
 
-已有资产的筛选与发布入口位于 `vehiclegs/` 顶层。用原始 RGB-D 单独训练一辆车，入口为 `python -m vehiclegs.reconstruction`。同车实拍对照入口为 `python -m vehiclegs.evaluation`。[判重流程](vehiclegs/workflow.py) · [资产发布](vehiclegs/library.py)
+全量构建入口和紧凑发布位于 `vehiclegs/` 顶层。按指定车头、轮廓和留出帧单独训练可使用 `python -m vehiclegs.reconstruction`，交互复核使用 `python -m vehiclegs.evaluation`。20 辆已采用车辆的工作区保留逐帧掩码、初始化及高斯 PLY 和原相机实拍对照。[H6 四步训练图解](vehiclegs/reconstruction/3DRealCar单车训练流程.md) · [车辆索引](../../outputs/vehiclegs/车辆索引.md) · [全量构建](vehiclegs/build.py) · [紧凑发布](vehiclegs/compact.py)
 
 - [dataset/](vehiclegs/dataset/README.md) 统一读取采集、相机、RGB-D 与部件标注，供判重、重建和验收共用。
 - [selection/](vehiclegs/selection/README.md) 判断车型、尺寸、车漆和照明外观是否允许复用，输出代表资产或待建原因。
@@ -15,17 +31,17 @@ VehicleGS 从 3DRealCar 环绕实拍数据建立供 RoadSceneGS 场景重建使�
 
 ## 数据与产物
 
-原始数据集位于 `/mnt/data-seagate/3DRealCar_Dataset/`，容器按同名路径只读挂载。正式资产库存放在 `/data/vehicle_assets/`，下游读取 `catalog.json`，3DRealCar 单车资产存放在 `realcar3d/<资产ID>/`。文中指向 `outputs/vehiclegs/` 的报告和清单需在有对应产物的 RoadSceneGS 工作区打开。单车重建和调试对照使用 `--output` 指定的工作目录，H6 首例位于 `outputs/vehiclegs/0-200/2024_07_05_16_13_43/`。全库增量判重的记录保存在库内，位置见下文。
+原始数据集位于 `/mnt/data-seagate/3DRealCar_Dataset/`，容器按同名路径只读挂载。正式资产库存放在 `/data/vehicle_assets/`，下游读取 `catalog.json`，3DRealCar 单车资产存放在 `realcar3d/<资产ID>/`。文中指向 `outputs/vehiclegs/` 的报告和清单需在有对应产物的 RoadSceneGS 工作区打开。训练工作根默认为项目的 `outputs/vehiclegs/`，每份采集归入“采集目录名_中文车型”的独立目录。哈弗 H6 对应 `2024_07_05_16_13_43_SUV_哈弗H6/`。来源 ZIP、训练输入、待复核轮次、采用权重及实拍结果可从同一入口定位。全库增量判重的记录保存在发布库内。[车辆索引](../../outputs/vehiclegs/车辆索引.md)
 
-按实际车身形态各训练一辆时，工作根的 `representatives.json` 固定每组代表及点数预算。每辆车从本次采集的实拍 RGB-D 直接优化。已有同采集 HUGSIM 权重只用于冻结后的对照。首次对照覆盖 16 个车身组，SUV 复用首例哈弗 H6。每组的结果可在汇总中打开，查看冻结权重对应的实拍照片、指标和 RoadSceneGS 放置状态。[16 个车型的验收结果](../../outputs/vehiclegs/车型验收汇总.md) · [训练方法](vehiclegs/reconstruction/README.md) · [验收方法](vehiclegs/evaluation/README.md) · [采集清单](../../outputs/vehiclegs/representatives.json)
+按实际车身形态各训练一辆时，工作根的 `representatives.json` 固定每组代表及点数预算。每辆车从本次采集的实拍 RGB-D 直接优化。已有同采集 HUGSIM 权重只用于冻结后的对照。首次对照覆盖 16 个车身组，SUV 复用首例哈弗 H6。每组的结果可在汇总中打开，查看冻结权重对应的实拍照片、指标和 RoadSceneGS 放置状态。[16 个车型的验收结果](../../outputs/vehiclegs/generalization/首轮汇总/车型验收汇总.md) · [训练方法](vehiclegs/reconstruction/README.md) · [验收方法](vehiclegs/evaluation/README.md) · [采集清单](../../outputs/vehiclegs/generalization/首轮汇总/representatives.json)
 
-针对原留出视角中前景 PSNR 低于 19 dB 的车辆，工作目录 `outputs/vehiclegs/psnr19/` 保存独立开发对照、候选权重和原相机复测结果。调查按漏渲染、轮廓边缘和车身内部定位误差，单列原来已达线的视角与正式发布指标。固定相机复验的逐车表提供每种车型对应的权重。[低分调查与定位](../../outputs/vehiclegs/psnr19/调查与优化.md) · [最终对照与逐车权重](../../outputs/vehiclegs/psnr19/固定相机复验.md)
+针对原留出视角中前景 PSNR 低于 19 dB 的车辆，单车开发对照和原相机复验保存在各车的 `历史实验/低分复验/`，跨车统计在 `generalization/低分复验/`。调查按漏渲染、轮廓边缘和车身内部定位误差，单列原来已达线的视角与正式发布指标。固定相机复验的逐车表提供每种车型对应的权重。[低分调查与定位](../../outputs/vehiclegs/generalization/低分复验/调查与优化.md) · [最终对照与逐车权重](../../outputs/vehiclegs/generalization/低分复验/固定相机复验.md)
 
-后续实拍复核将东风垃圾车单列，另外补入一辆敞开栏板货车，现有代表覆盖 17 个车身组。通用训练对照另含三辆独立车辆，合计 20 辆、60 张检验照片。按整车查看黑白背景、车外杂影、薄结构和车身细节，再查同相机的指标与权重。[现行代表和独立采集](../../outputs/vehiclegs/generalization/representatives.json) · [车型与实拍验收](../../outputs/vehiclegs/generalization/车型与实拍验收.md)
+后续实拍复核将东风垃圾车单列，另外补入一辆敞开栏板货车，现有代表覆盖 17 个车身组。通用训练对照另含三辆独立车辆，合计 20 辆、60 张检验照片。按整车查看黑白背景、车外杂影、薄结构和车身细节，再查同相机的指标与权重。[现行代表和独立采集](../../outputs/vehiclegs/representatives.json) · [车型与实拍验收](../../outputs/vehiclegs/generalization/车型与实拍验收.md)
 
 公路自行车与骑手、摩托车与骑手、站姿行人的固定姿态权重发布在 `/data/vehicle_assets/road_users/`。两份骑手资产在来源网格的新视角通过验收，按 `two_wheels` 登记到根清单的 `assets`。站姿行人在三个实拍机位中通过两个，登记在 `candidate_assets`，限非商业用途。工作目录 `outputs/vehiclegs/road_users/` 保留制作记录。[发布权重、环绕视频与验收结果](/data/vehicle_assets/road_users/index.html) · [制作与验收方法](vehiclegs/reconstruction/README.md#独立骑手与行人资产)
 
-## 现有判重工具
+## 历史增量判重工具
 
 VehicleGS 在单车重建前判断现有资产能否代表这辆车。初始代表来自压缩库根目录的 `catalog.json`。程序读取其中 `source_dataset=3DRealCar` 且 `eligible=true` 的条目，以库内相对路径加载权重。登记已有车辆只需要压缩库。新候选来自 3DRealCar 采集 ZIP、部件分割 ZIP 和三份标注表。[数据集说明](https://github.com/LiAutoAD/3DRealCar_Dataset)
 

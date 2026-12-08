@@ -24,6 +24,7 @@ MODEL_TITLES = {
     "hugsim_full": "HUGSIM original",
     "hugsim_compact": "HUGSIM compact",
     "direct": "VehicleGS direct RGB-D",
+    "direct_calibrated": "VehicleGS calibrated camera",
 }
 MANUAL_SOURCES = {
     "official_parts": "official part mask",
@@ -32,6 +33,10 @@ MANUAL_SOURCES = {
 EXTERNAL_SOURCES = {
     "source_dataset_mask": "source dataset mask",
     "source_mesh_silhouette": "source mesh silhouette",
+}
+AUTOMATIC_SOURCES = {
+    "automatic_silhouette": "automatic outline (diagnostic)",
+    "unavailable": "no reference outline",
 }
 
 
@@ -323,9 +328,11 @@ def panel_image(view, rgb, alpha):
     y, x = np.nonzero(mask)
     h, w = mask.shape
     # Keep the same crop for every prediction, including overdraw outside the silhouette.
-    margin = int(max(x.max() - x.min(), y.max() - y.min()) * 0.12) + 6
-    ys = slice(max(0, y.min() - margin), min(h, y.max() + margin + 1))
-    xs = slice(max(0, x.min() - margin), min(w, x.max() + margin + 1))
+    ys, xs = slice(None), slice(None)
+    if len(x):
+        margin = int(max(x.max() - x.min(), y.max() - y.min()) * 0.12) + 6
+        ys = slice(max(0, y.min() - margin), min(h, y.max() + margin + 1))
+        xs = slice(max(0, x.min() - margin), min(w, x.max() + margin + 1))
     if alpha is None:
         image = view.rgb.copy()
         contours = cv2.findContours(
@@ -348,11 +355,11 @@ def save_panel(output, rows, names):
         "RGB", (cell_w * (len(names) + 1), 46 + cell_h * len(rows)), "#ebedf0"
     )
     draw = ImageDraw.Draw(canvas)
-    sources = MANUAL_SOURCES | EXTERNAL_SOURCES
+    sources = MANUAL_SOURCES | EXTERNAL_SOURCES | AUTOMATIC_SOURCES
     reference = (
         "Reference rendering"
         if all(r[3] == "source_mesh_silhouette" for r in rows)
-        else "Annotated photograph"
+        else "Held-out photograph"
     )
     for col, name in enumerate([reference] + [MODEL_TITLES[key] for key in names]):
         draw.text((col * cell_w + 9, 12), name, fill="#183449", font=font)
@@ -368,9 +375,12 @@ def save_panel(output, rows, names):
                 caption = f"Frame {frame_id} | {sources[mask_source]}"
             else:
                 row = metrics[names[j - 1]]
-                depth = row["depth_median_abs_m"]
-                depth_text = "n/a" if depth is None else f"{depth * 100:.1f} cm"
-                caption = f"IoU {row['iou']:.3f}   PSNR {row['foreground_psnr_db']:.2f} dB   depth {depth_text}"
+                if row["iou"] is None:
+                    caption = "Reference unavailable"
+                else:
+                    depth = row["depth_median_abs_m"]
+                    depth_text = "n/a" if depth is None else f"{depth * 100:.1f} cm"
+                    caption = f"IoU {row['iou']:.3f}   PSNR {row['foreground_psnr_db']:.2f} dB   depth {depth_text}"
             draw.text((left + 9, top + 267), caption, fill="#183449", font=font)
     canvas.save(output, quality=94, subsampling=0)
 
@@ -397,7 +407,7 @@ def same_vehicle(capture_key, library):
     return row
 
 
-def checked_partition(manifest, fit):
+def checked_partition(manifest, fit, *, allow_automatic=False):
     train = [r["frame_id"] for r in manifest["train"]]
     holdout = manifest["holdout"]
     ids = [r["frame_id"] for r in holdout]
@@ -418,6 +428,8 @@ def checked_partition(manifest, fit):
     sources = MANUAL_SOURCES
     if manifest.get("source_dataset", "3DRealCar") != "3DRealCar":
         sources = sources | EXTERNAL_SOURCES
+    if allow_automatic and "automatic_selection" in manifest:
+        sources = sources | AUTOMATIC_SOURCES
     if any(r["mask_source"] not in sources for r in holdout):
         raise ValueError("Holdout scoring requires independent foreground references")
 
@@ -431,6 +443,7 @@ def evaluate_capture(
     gpu,
     library=Path("/data/vehicle_assets"),
     source=Path("/data/realcar3d"),
+    direct_only=False,
 ):
     from ..reconstruction.data import load_view
 
@@ -456,12 +469,12 @@ def evaluate_capture(
         raise ValueError(
             "Direct model, capture ID and training report must refer to the same capture"
         )
-    checked_partition(manifest, fit)
+    checked_partition(manifest, fit, allow_automatic=direct_only)
     trained, direct_transform, _ = model_inputs(direct, direct_row, device)
     dataset = manifest.get("source_dataset", "3DRealCar")
     if dataset != direct_row.get("source_dataset", "3DRealCar"):
         raise ValueError("Capture and checkpoint have different source datasets")
-    row = same_vehicle(key, library) if dataset == "3DRealCar" else None
+    row = same_vehicle(key, library) if dataset == "3DRealCar" and not direct_only else None
     models, paths, points = {}, {}, {}
     if row:
         aid = row["id"]
@@ -483,6 +496,11 @@ def evaluate_capture(
     models["direct"] = trained, direct_transform
     paths["direct"] = str(direct / direct_row["checkpoint"])
     points["direct"] = direct_row["gaussians"]
+    calibration = manifest.get("automatic_selection", {}).get("camera_registration", {})
+    if calibration.get("status") == "registered":
+        models["direct_calibrated"] = models["direct"]
+        paths["direct_calibrated"] = paths["direct"]
+        points["direct_calibrated"] = points["direct"]
     per_frame, images, labels = {}, [], {}
     for holdout_row in manifest["holdout"]:
         view = load_view(prepared, holdout_row)
@@ -490,15 +508,24 @@ def evaluate_capture(
         metrics = {}
         panels = [panel_image(view, None, None)]
         for name, (model, transform) in models.items():
+            camera = view.camera_to_asset
+            if name == "direct_calibrated":
+                with np.load(prepared / "views" / (view.frame_id + ".npz"), allow_pickle=False) as saved:
+                    camera = saved["registered_camera_to_asset"]
             tensors = render(
                 model,
-                [np.linalg.solve(view.camera_to_asset, transform)],
+                [np.linalg.solve(camera, transform)],
                 [view.intrinsic],
                 w,
                 h,
             )
             rgb, alpha, depth = [out[0].cpu().numpy() for out in tensors]
-            metrics[name] = frame_metrics(view, rgb, alpha, depth)
+            if view.mask_source == "unavailable":
+                metrics[name] = dict(iou=None, foreground_psnr_db=None, depth_median_abs_m=None)
+            else:
+                metrics[name] = frame_metrics(view, rgb, alpha, depth)
+            if view.mask_source in AUTOMATIC_SOURCES:
+                metrics[name]["passed"] = None
             panels.append(panel_image(view, rgb, alpha))
         labels[view.frame_id] = view.mask_source
         per_frame[view.frame_id] = metrics

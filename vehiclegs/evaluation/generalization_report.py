@@ -1,12 +1,14 @@
 """Publish one reviewed checkpoint per body group and separate cross-vehicle results."""
 
 import argparse
+import os
 import hashlib
 from collections import Counter
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote
 
+from ..workspace import HISTORY, vehicle
 from ..library import write_json
 from .compare import LIMITS
 from .generalization import MODELS, read
@@ -48,18 +50,24 @@ def summarize(rows):
 def report(root):
     study = root / "generalization"
     established = {
-        r["capture_key"]: r for r in read(root / "representatives.json")["cases"]
+        r["capture_key"]: r
+        for r in read(study / "首轮汇总/representatives.json")["cases"]
     }
     blind = [row["capture_key"] for row in read(study / "new/cases.json")["cases"]]
     representatives = {
         row["capture_key"]: row["body_group"]
-        for row in read(study / "representatives.json")["cases"]
+        for row in read(root / "representatives.json")["cases"]
     }
     if set(established) & set(blind):
         raise ValueError("Independent evaluation requires new captures")
     cases, frame_rows = [], []
     for key in [*established, *blind]:
-        area = (study / "new" if key in blind else study) / key / "evaluation"
+        area = (
+            vehicle(root, key)
+            / HISTORY
+            / ("独立新车" if key in blind else "通用配方")
+            / "evaluation"
+        )
         doc = read(area / "comparison.json")
         review = read(area / "visual_review.json")
         ids = [r["frame"] for r in doc["frames"]]
@@ -125,12 +133,10 @@ def report(root):
                 "placement": doc["placements"][chosen],
                 "placements": doc["placements"],
                 "review": review,
-                "directory": area.relative_to(study).as_posix(),
+                "directory": os.path.relpath(area, study),
                 "frames": ids,
                 "prepared_correction": (
-                    correction.relative_to(study).as_posix()
-                    if correction.is_file()
-                    else None
+                    os.path.relpath(correction, study) if correction.is_file() else None
                 ),
             }
         )
@@ -349,7 +355,7 @@ def report(root):
         key = c["capture_key"]
         if not established.get(key, {}).get("reference_asset_id"):
             continue
-        source = root / key / "evaluation/metrics.json"
+        source = vehicle(root, key) / HISTORY / "首轮/evaluation/metrics.json"
         prior = read(source)
         if prior["capture_key"] != key or set(prior["per_frame"]) != set(c["frames"]):
             raise ValueError(
@@ -364,7 +370,7 @@ def report(root):
             for model in ("general", c["adopt"])
         ]
         lines.append(
-            f"| [{GROUP_NAMES[c['body_group']]}]({quote('../' + key + '/evaluation/metrics.json')}) | {' | '.join(f'{n:.2f}' for n in scores)} |"
+            f"| [{GROUP_NAMES[c['body_group']]}]({quote(os.path.relpath(source, study))}) | {' | '.join(f'{n:.2f}' for n in scores)} |"
         )
     lines.extend(
         [

@@ -5,6 +5,7 @@ import json
 import pytest
 
 from vehiclegs.reconstruction import train as fitting
+from vehiclegs.workspace import HISTORY, INPUT, MODEL, PENDING, vehicle
 
 
 @pytest.mark.parametrize(
@@ -34,12 +35,37 @@ def test_duplicate_manifest_rejected_before_training(
     assert not (tmp_path / "volume").exists()
 
 
+def test_refitting_adopted_weights_trains_a_new_single_candidate(tmp_path, monkeypatch):
+    row = {"body_group": "van", "capture_key": "volume/one"}
+    car = vehicle(tmp_path, row["capture_key"], row)
+    prepared = car / INPUT
+    prepared.mkdir()
+    (prepared / "capture.json").write_text(json.dumps(row))
+    binding = fitting.prepared_digest(prepared)
+    current = car / MODEL
+    current.mkdir()
+    fit = {"budget": 1000, "recipe": "baseline", "prepared_manifest_sha256": binding}
+    (current / "training.json").write_text(json.dumps(fit))
+    (current / "gs.pth").write_bytes(b"current weights")
+
+    def new_fit(data, output, device, budget, recipe):
+        assert data == prepared
+        (output / "training.json").write_text(json.dumps(fit))
+        (output / "gs.pth").write_bytes(b"fresh fit")
+
+    monkeypatch.setattr(fitting, "train", new_fit)
+    run = fitting.train_candidate(prepared, "cpu", 1000)
+    assert run.parent == car / PENDING
+    assert (run / MODEL / "gs.pth").read_bytes() == b"fresh fit"
+    assert (current / "gs.pth").read_bytes() == b"current weights"
+
+
 def test_same_frame_ids_do_not_authorize_changed_foreground(tmp_path, monkeypatch):
     row = dict(body_group="van", capture_key="volume/first", family="car", budget=1000)
     manifest = tmp_path / "cases.json"
     manifest.write_text(json.dumps({"cases": [row]}))
-    case = tmp_path / row["capture_key"]
-    prepared = case / "prepared"
+    case = vehicle(tmp_path, row["capture_key"], row)
+    prepared = case / INPUT
     prepared.mkdir(parents=True)
     capture = {**row, "train": [{"frame_id": "00001", "foreground_px": 42}]}
     manifest_file = prepared / "capture.json"
@@ -56,9 +82,12 @@ def test_same_frame_ids_do_not_authorize_changed_foreground(tmp_path, monkeypatc
     monkeypatch.setattr(fitting, "train", replace_prepared_during_fit)
     with pytest.raises(ValueError, match="changed before publishing"):
         fitting.train_batch(manifest, [], "cuda:0")
-    output = case / "direct"
-    assert not output.exists()
-    output.mkdir()
+    output = case / HISTORY / "冻结" / MODEL
+    assert not (case / MODEL).exists() and not list((case / PENDING).glob("*/" + MODEL))
+    output.mkdir(parents=True)
+    (output / "gs.pth").touch()
+    row["candidate"] = (output / "gs.pth").relative_to(tmp_path).as_posix()
+    manifest.write_text(json.dumps({"cases": [row]}))
     (output / "asset.json").write_text(
         json.dumps({**row, "training_report": "training.json"})
     )
@@ -95,10 +124,10 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
     from hashlib import sha256
 
     key = "volume/vehicle"
-    case = tmp_path / key
-    prepared = case / "prepared"
-    prepared.mkdir(parents=True)
     row = dict(capture_key=key, family="truck", body_group="truck", budget=1000)
+    case = vehicle(tmp_path, key, row)
+    prepared = case / INPUT
+    prepared.mkdir()
     evidence = dict(
         **row,
         annotation={"model": "垃圾车"},
@@ -107,8 +136,9 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
     )
     (prepared / "capture.json").write_text(json.dumps(evidence))
     digest = fitting.prepared_digest(prepared)
-    old = case / "direct"
-    old.mkdir()
+    old = case / HISTORY / "首轮/direct"
+    old.mkdir(parents=True)
+    (old / "gs.pth").touch()
     asset = dict(
         **row, training_report="training.json", checkpoint="gs.pth", gaussians=1000
     )
@@ -129,7 +159,20 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
         )
     )
     original_manifest = tmp_path / "representatives.json"
-    original_manifest.write_text(json.dumps({"cases": [row]}))
+    proof = json.loads((case / "evaluation/metrics.json").read_text())
+    original_manifest.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        **row,
+                        "baseline": str((old / "gs.pth").relative_to(tmp_path)),
+                        "verified_baseline": proof,
+                    }
+                ]
+            }
+        )
+    )
     checked = []
     monkeypatch.setattr(
         fitting, "model_inputs", lambda path, *args: checked.append(path)
@@ -137,16 +180,16 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
     fitting.train_batch(original_manifest, [], "cuda:0")
     assert checked == [old]
 
-    study = tmp_path / "generalization"
-    current = study / "new" / key / "direct"
+    current = case / HISTORY / "通用配方/direct"
     current.mkdir(parents=True)
+    (current / "gs.pth").touch()
     (current / "asset.json").write_text(
         json.dumps({**asset, "body_group": "garbage_truck"})
     )
     (current / "training.json").write_text(
         json.dumps({**fit, "recipe": "silhouette", "prepared_manifest_sha256": digest})
     )
-    manifest = study / "representatives.json"
+    manifest = tmp_path / "reviewed.json"
     manifest.write_text(
         json.dumps(
             {
@@ -155,8 +198,8 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
                         **row,
                         "body_group": "garbage_truck",
                         "holdout": ["20"],
-                        "prepared": f"../{key}/prepared",
-                        "candidate": f"new/{key}/direct/gs.pth",
+                        "prepared": str(prepared.relative_to(tmp_path)),
+                        "candidate": str((current / "gs.pth").relative_to(tmp_path)),
                     }
                 ]
             }
@@ -165,8 +208,14 @@ def test_reviewed_manifest_resolves_candidate_and_preserves_original_label(
     fitting.train_batch(manifest, [], "cuda:0", "silhouette")
     assert checked == [old, current]
     assert json.loads((old / "asset.json").read_text())["body_group"] == "truck"
-    with pytest.raises(ValueError, match="Existing direct model disagrees"):
-        fitting.train_batch(manifest, [], "cuda:0", "foreground")
+    chosen = sorted((case / PENDING).glob("*/" + MODEL + "/training.json"))
+    assert len(chosen) == 2
+    assert json.loads(chosen[0].read_text())["prepared_manifest_sha256"] == digest
+    broken = json.loads(manifest.read_text())
+    broken["cases"][0]["candidate"] = "../foreign/gs.pth"
+    manifest.write_text(json.dumps(broken))
+    with pytest.raises(ValueError, match="归属本车"):
+        fitting.train_batch(manifest, [], "cuda:0", "silhouette")
 
 
 def test_silhouette_loss_separates_thin_support_boundary_and_full_image():

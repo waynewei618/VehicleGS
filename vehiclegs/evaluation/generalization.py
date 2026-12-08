@@ -13,6 +13,7 @@ import torch
 from .photometry import direct_source
 from .placement import check_placement
 from ..inventory import photo_reviews
+from ..workspace import HISTORY, bound_input, vehicle
 from ..library import write_json
 
 
@@ -181,11 +182,14 @@ def fit_preview(canvas, source, x, y, w, h):
 
 def evaluate(root, key, gpu):
     study = root / "generalization"
-    new = study / "new" / key
-    independent = (new / "prepared/capture.json").is_file()
-    original = new if independent else root / key
-    work = new if independent else study / key
-    prepared = original / "prepared"
+    car = vehicle(root, key)
+    archived = car / HISTORY
+    independent = (archived / "独立新车").is_dir()
+    original = archived / ("独立新车" if independent else "首轮")
+    work = original if independent else archived / "通用配方"
+    prepared = bound_input(
+        car, read(work / "direct/training.json")["prepared_manifest_sha256"]
+    )
     capture = read(prepared / "capture.json")
     freeze = read(study / "selection.json")
     folder = work / "evaluation"
@@ -195,14 +199,14 @@ def evaluate(root, key, gpu):
         "baseline": (prepared, original / ("baseline" if independent else "direct"))
     }
     if not independent:
-        prior = root / "psnr19"
+        prior = study / "低分复验"
         entry = next(
             v
             for v in read(prior / "fixed_camera_results.json")["vehicles"]
             if v["capture_key"] == key
         )
         prev = (prior / entry["checkpoint_relative_to_study"]).resolve().parent
-        prev_prep = prior / key / "prepared"
+        prev_prep = archived / "低分复验/prepared"
         paths["previous"] = (
             prev_prep if (prev_prep / "capture.json").is_file() else prepared,
             prev,
@@ -242,7 +246,7 @@ def evaluate(root, key, gpu):
         locked = freeze["cases"][key]
         historically_verified = next(
             row.get("verified_baseline", {})
-            for row in read(root / "representatives.json")["cases"]
+            for row in read(study / "首轮汇总/representatives.json")["cases"]
             if row["capture_key"] == key
         )
         if (

@@ -9,8 +9,13 @@ from .workflow import inventory, run
 
 
 def main():
-    parser = argparse.ArgumentParser(description="3DRealCar 增量判重与构建登记")
+    parser = argparse.ArgumentParser(description="3DRealCar 车辆资产建库")
     commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("build", help="每次采集分别训练、实拍验收并发布紧凑资产")
+    build.add_argument("--dataset", type=Path, default=Path("/mnt/data-seagate/3DRealCar_Dataset"))
+    build.add_argument("--library", type=Path, default=Path("/data/vehicle_assets"))
+    build.add_argument("--gpus", type=int, nargs="+", required=True, help="一张或两张空闲 GPU")
+    build.add_argument("--capture", action="append", default=[], help="可重复的 分卷/完整采集目录，默认遍历全库")
     for command, help_text in [
         ("seed", "登记压缩库，生成已有资产特征"),
         ("inventory", "预先分类全部采集"),
@@ -29,6 +34,12 @@ def main():
                 "--builder", help="单车构建命令，末尾将传入请求 JSON 和输出目录。省略时登记待构建项"
             )
     args = parser.parse_args()
+    if args.command == "build":
+        from .build import run_build
+
+        counts = run_build(args.library, args.dataset, args.capture, args.gpus)
+        print(json.dumps(counts, ensure_ascii=False))
+        return int(bool(counts.get("failed")))
     directory = args.library.resolve() / "dedup"
     directory.mkdir(exist_ok=True)
     with (directory / "writer.lock").open("a") as lock:

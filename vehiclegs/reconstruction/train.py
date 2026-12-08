@@ -3,10 +3,10 @@
 import argparse
 from contextlib import redirect_stdout
 from dataclasses import replace
-import fcntl
 from hashlib import sha256
 import json
 import math
+import shutil
 import time
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -765,153 +765,200 @@ def train(prepared, output, device, budget=None, recipe="baseline"):
             )
 
 
-def train_batch(manifest, groups, device, recipe="baseline"):
-    """Train selected prepared captures once, keeping independent case outputs and logs."""
-    root = manifest.resolve().parent
-    cases = json.loads(manifest.read_text())["cases"]
-    known, paths, outputs = set(), set(), set()
-    for row in cases:
-        group, key = row["body_group"], row["capture_key"]
-        case = (root / key).resolve()
-        if group in known:
-            raise ValueError(f"Repeated body group: {group}")
-        if (
-            not case.is_relative_to(root)
-            or case == root
-            or len(Path(key).parts) != 2
-            or ".." in Path(key).parts
-            or Path(key).is_absolute()
-            or case in paths
-        ):
-            raise ValueError(f"Invalid or repeated capture key: {key}")
-        known.add(group)
-        paths.add(case)
-        if ("prepared" in row) != ("candidate" in row):
-            raise ValueError(f"Specify both prepared and candidate paths for {key}")
-        if "candidate" in row:
-            checkpoint = Path(row["candidate"])
+def train_candidate(
+    prepared,
+    device,
+    budget=None,
+    recipe="baseline",
+    *,
+    references=None,
+    verified=None,
+    expected_binding=None,
+):
+    from ..workspace import (
+        CARD,
+        MODEL,
+        PENDING,
+        bound_input,
+        digest,
+        next_round,
+        read,
+        update_index,
+        vehicle_lock,
+        write_json,
+    )
+
+    prepared = Path(prepared).resolve()
+    car = next((p for p in prepared.parents if (p / CARD).is_file()), None)
+    if car is None:
+        raise ValueError(f"3DRealCar 训练输入须位于登记的车辆目录：{prepared}")
+    with vehicle_lock(car):
+        if expected_binding is not None:
+            prepared = bound_input(car, expected_binding)
+        capture = read(prepared / "capture.json")
+        key = capture["capture_key"]
+        if read(car / CARD)["capture_key"] != key:
+            raise ValueError(f"训练资料与车目录的采集键不符：{key}")
+        binding = prepared_digest(prepared)
+        limit = (
+            budget
+            if budget is not None
+            else surface_budget(capture["dimensions_wlh_m"])
+        )
+        outputs = sorted((car / PENDING).glob("*/" + MODEL))
+        if references is not None:
+            # Only batch jobs request reuse of frozen weights. A single refit trains anew.
+            outputs.extend((car / MODEL, *references))
+        reuse = None
+        for model in outputs:
+            if not (model / "training.json").is_file():
+                continue
+            fit = read(model / "training.json")
+            if fit.get("recipe", "baseline") != recipe or fit["budget"] != limit:
+                continue
+            source = fit.get("prepared_manifest_sha256")
             if (
-                checkpoint.is_absolute()
-                or checkpoint.name != "gs.pth"
-                or Path(row["prepared"]).is_absolute()
+                source is None
+                and verified
+                and digest(model / "training.json")
+                == verified["training_report_sha256"]
+            ):
+                source = verified["prepared_manifest_sha256"]
+            if source != binding:
+                continue
+            asset = read(model / "asset.json")
+            if (
+                asset["capture_key"] != key
+                or fit["capture_key"] != key
+                or asset.get("checkpoint") != "gs.pth"
+                or asset["family"] != capture["family"]
+                or asset.get("body_group", capture["body_group"])
+                not in (capture["body_group"], prepared_body_group(capture))
+                or asset["budget"] != limit
+                or fit["gaussians"] != asset["gaussians"]
+                or fit["training_frames"] != [v["frame_id"] for v in capture["train"]]
+            ):
+                raise ValueError(f"已有权重与本车准备资料不符：{model}")
+            model_inputs(model, asset, "cpu")
+            if model.parent.parent == car / PENDING:
+                update_index(car.parent)
+                return model.parent
+            reuse = model
+            break
+        owner = prepared.parent
+        run = (
+            owner
+            if owner.parent == car / PENDING and not (owner / MODEL).exists()
+            else next_round(car, recipe)
+        )
+        run.mkdir(parents=True, exist_ok=True)
+        with (
+            (run / "训练.log").open("a") as log,
+            TemporaryDirectory(prefix=".拟合-", dir=run) as temp,
+        ):
+            model = Path(temp)
+            if reuse is None:
+                with redirect_stdout(log):
+                    train(prepared, model, device, budget, recipe)
+            else:
+                shutil.copytree(reuse, model, dirs_exist_ok=True)
+                print(f"复用已核对的权重 {reuse}", file=log)
+                if "prepared_manifest_sha256" not in fit:
+                    write_json(
+                        model / "training.json",
+                        {**fit, "prepared_manifest_sha256": binding},
+                    )
+            fit = read(model / "training.json")
+            if (
+                fit["prepared_manifest_sha256"] != binding
+                or prepared_digest(prepared) != binding
             ):
                 raise ValueError(
-                    f"Expected relative prepared and candidate checkpoint paths for {key}"
+                    f"Prepared manifest changed before publishing the candidate: {key}"
                 )
-            output = (root / checkpoint).resolve().parent
-        else:
-            output = case / "direct"
-        if output == root or not output.is_relative_to(root) or output in outputs:
-            raise ValueError(f"Invalid or repeated candidate output: {output}")
-        outputs.add(output)
-    if groups and set(groups) - known:
-        raise ValueError(f"Unknown groups: {sorted(set(groups) - known)}")
-    for row in cases:
+            model.rename(run / MODEL)
+    update_index(car.parent)
+    return run
+
+
+def train_batch(manifest, groups, device, recipe="baseline", output_root=None):
+    from ..workspace import INPUT, bound_input, read, source_parts, vehicle
+
+    manifest = Path(manifest).resolve()
+    root = Path(output_root or manifest.parent).resolve()
+    rows = read(manifest)["cases"]
+    known = set()
+    keys = set()
+    for row in rows:
         group, key = row["body_group"], row["capture_key"]
-        if groups and group not in groups:
+        source_parts(key)
+        if group in known:
+            raise ValueError(f"Repeated body group: {group}")
+        if key in keys:
+            raise ValueError(f"Invalid or repeated capture key: {key}")
+        known.add(group)
+        keys.add(key)
+    if set(groups or ()) - known:
+        raise ValueError(f"Unknown groups: {sorted(set(groups) - known)}")
+    for row in rows:
+        if groups and row["body_group"] not in groups:
             continue
-        case = root / key
-        explicit_paths = "candidate" in row
-        prepared = (root / row.get("prepared", f"{key}/prepared")).resolve()
-        output = (root / row.get("candidate", f"{key}/direct/gs.pth")).resolve().parent
-        manifest_bytes = (prepared / "capture.json").read_bytes()
-        capture = json.loads(manifest_bytes)
-        canonical = prepared_body_group(capture)
-        expected_digest = sha256(manifest_bytes).hexdigest()
-        # Historical manifests and their saved assets use the original label.
-        # Current explicit candidate paths use the reviewed body group.
-        allowed_groups = (
-            {canonical} if explicit_paths else {canonical, capture["body_group"]}
+        key = row["capture_key"]
+        car = vehicle(root, key)
+        prepared = (
+            (root / row["prepared"]).resolve() if row.get("prepared") else car / INPUT
         )
-        if group not in allowed_groups:
-            raise ValueError(f"Prepared {key} and manifest disagree on body_group")
-        for name in ("capture_key", "family"):
-            if capture[name] != row[name]:
-                raise ValueError(f"Prepared {key} and manifest disagree on {name}")
-        if "holdout" in row and row["holdout"] != [
-            v["frame_id"] for v in capture["holdout"]
-        ]:
-            raise ValueError(f"Prepared {key} and manifest disagree on holdout")
-        # Lock the existing log during both the check and the fit. Successful runs
-        # are reusable even when two GPU workers are assigned overlapping selections.
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with (output.parent / (output.name + "_training.log")).open("a") as log:
-            fcntl.flock(log, fcntl.LOCK_EX)
-            if prepared_digest(prepared) != expected_digest:
-                raise ValueError(
-                    f"Prepared manifest changed while waiting to train {key}"
-                )
-            if output.exists():
-                asset = json.loads((output / "asset.json").read_text())
-                fit_bytes = (output / asset["training_report"]).read_bytes()
-                fit = json.loads(fit_bytes)
-                binding = fit.get("prepared_manifest_sha256")
-                if binding is None and not explicit_paths:
-                    verified = row.get("verified_baseline", {})
-                    evaluation = case / "evaluation/metrics.json"
-                    if not verified and evaluation.is_file():
-                        previous = json.loads(evaluation.read_text())
-                        previous_checkpoint = Path(
-                            previous.get("models", {}).get("direct", "")
-                        )
-                        if (
-                            previous.get("capture_key") == key
-                            and previous_checkpoint.resolve()
-                            == output / asset["checkpoint"]
-                        ):
-                            verified = previous
-                    if sha256(fit_bytes).hexdigest() == verified.get(
-                        "training_report_sha256"
-                    ):
-                        binding = verified["prepared_manifest_sha256"]
-                expected_budget = row["budget"]
-                if expected_budget is None:
-                    limit = 30000 if row["family"] == "two_wheels" else 100000
-                    expected_budget = min(
-                        surface_budget(capture["dimensions_wlh_m"]), limit
-                    )
-                if (
-                    asset["capture_key"] != key
-                    or fit["capture_key"] != key
-                    or binding != expected_digest
-                    or fit.get("recipe", "baseline") != recipe
-                    or asset.get("checkpoint") != "gs.pth"
-                    or asset.get("family") != row["family"]
-                    or asset.get("body_group", None if explicit_paths else group) not in allowed_groups
-                    or expected_budget != asset["budget"]
-                    or fit["budget"] != asset["budget"]
-                    or fit["gaussians"] != asset["gaussians"]
-                    or fit["training_frames"]
-                    != [v["frame_id"] for v in capture["train"]]
-                ):
-                    raise ValueError(
-                        f"Existing direct model disagrees with manifest: {key}"
-                    )
-                model_inputs(output, asset, "cpu")
-                print(
-                    f"reuse {group} {key}: {asset['gaussians']} Gaussians", flush=True
-                )
+        if not prepared.is_relative_to(car):
+            raise ValueError(f"训练资料须归属本车：{key}")
+        if row.get("prepared_manifest_sha256"):
+            prepared = bound_input(car, row["prepared_manifest_sha256"])
+        capture = read(prepared / "capture.json")
+        if (
+            capture["capture_key"] != key
+            or capture["family"] != row["family"]
+            or row["body_group"]
+            not in (capture["body_group"], prepared_body_group(capture))
+            or (
+                "holdout" in row
+                and row["holdout"] != [v["frame_id"] for v in capture["holdout"]]
+            )
+        ):
+            raise ValueError(f"Prepared {key} and manifest disagree")
+        refs = []
+        binding = row.get("prepared_manifest_sha256") or prepared_digest(prepared)
+        for name in ("candidate", "baseline"):
+            if not row.get(name):
                 continue
-            print(f"train {group} {key} on {device}", flush=True)
-            with TemporaryDirectory(prefix=".direct-", dir=output.parent) as staged:
-                with redirect_stdout(log):
-                    train(prepared, Path(staged), device, row["budget"], recipe)
-                fit = json.loads((Path(staged) / "training.json").read_text())
-                if (
-                    fit["prepared_manifest_sha256"] != expected_digest
-                    or prepared_digest(prepared) != expected_digest
-                ):
-                    raise ValueError(
-                        f"Prepared manifest changed before publishing the candidate: {key}"
-                    )
-                Path(staged).rename(output)
-            print(f"finished {group} {key}", flush=True)
+            checkpoint = (root / row[name]).resolve()
+            if not checkpoint.is_relative_to(car) or checkpoint.name != "gs.pth":
+                raise ValueError(f"候选权重须归属本车：{key}")
+            if not checkpoint.is_file():
+                raise FileNotFoundError(checkpoint)
+            fit = read(checkpoint.parent / "training.json")
+            if fit.get("prepared_manifest_sha256", binding) != binding:
+                raise ValueError(
+                    f"Existing direct model disagrees with manifest: {key}"
+                )
+            refs.append(checkpoint.parent)
+        print(
+            train_candidate(
+                prepared,
+                device,
+                row.get("budget"),
+                recipe,
+                references=refs,
+                verified=row.get("verified_baseline"),
+                expected_binding=binding,
+            ),
+            flush=True,
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prepared", type=Path, nargs="?")
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--output", type=Path, help="独立骑手或行人资产的权重目录")
+    parser.add_argument("--output-root", type=Path, help="批量清单所用的逐车工作根")
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--budget", type=int)
     parser.add_argument(
@@ -933,11 +980,19 @@ def main():
             parser.error(
                 "--manifest uses the prepared data, output and budget for each case"
             )
-        train_batch(args.manifest, args.groups, device, args.recipe)
+        train_batch(args.manifest, args.groups, device, args.recipe, args.output_root)
     else:
-        if not args.prepared or not args.output or args.groups:
-            parser.error("Provide prepared and --output, or choose --manifest")
-        train(args.prepared, args.output, device, args.budget, args.recipe)
+        if not args.prepared or args.groups or args.output_root:
+            parser.error("提供单车训练输入目录，或用 --manifest 进行批量训练")
+        capture = json.loads((args.prepared / "capture.json").read_text())
+        if capture.get("source_dataset", "3DRealCar") == "3DRealCar":
+            if args.output:
+                parser.error("3DRealCar 的候选自动写入同车待复核目录")
+            print(train_candidate(args.prepared, device, args.budget, args.recipe))
+        else:
+            if not args.output:
+                parser.error("骑手或行人训练须指定 --output")
+            train(args.prepared, args.output, device, args.budget, args.recipe)
 
 
 if __name__ == "__main__":

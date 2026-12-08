@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import os
 import json
 from pathlib import Path
 from statistics import median
@@ -13,27 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .compare import LIMITS, checked_partition
 from ..library import write_json
 from ..inventory import photo_reviews
-
-
-GROUP_NAMES = {
-    "sedan": "轿车",
-    "hatchback": "两厢车",
-    "wagon": "旅行车",
-    "coupe": "双门轿跑",
-    "convertible": "敞篷车",
-    "suv": "SUV",
-    "mpv": "MPV",
-    "van": "厢式车",
-    "pickup": "皮卡",
-    "truck": "普通货车",
-    "garbage_truck": "垃圾车",
-    "bus": "客车",
-    "three_wheeler": "三轮车",
-    "forklift": "叉车",
-    "road_roller": "压路机",
-    "cart": "小型接驳车",
-    "loader": "装载机",
-}
+from ..workspace import GROUP_NAMES, HISTORY, bound_input, vehicle
 
 
 PHOTO_GROUPS = photo_reviews()
@@ -45,12 +26,15 @@ def reviewed_group(key, recorded):
 
 def summarize(directory, case):
     key = case["capture_key"]
-    root = directory / key
+    car = vehicle(directory.parents[1], key)
+    root = car / HISTORY / "首轮"
 
     def read(relative):
         return json.loads((root / relative).read_text())
 
-    capture = read("prepared/capture.json")
+    initial = case.get("verified_baseline") or read("direct/training.json")
+    prepared = bound_input(car, initial["prepared_manifest_sha256"])
+    capture = json.loads((prepared / "capture.json").read_text())
     asset = read("direct/asset.json")
     train = read("direct/training.json")
     report = read("evaluation/metrics.json")
@@ -66,7 +50,7 @@ def summarize(directory, case):
     prior_baseline = "verified_baseline" in case
     current_binding = {
         "prepared_manifest_sha256": hashlib.sha256(
-            (root / "prepared/capture.json").read_bytes()
+            (prepared / "capture.json").read_bytes()
         ).hexdigest(),
         "training_report_sha256": hashlib.sha256(
             (root / "direct/training.json").read_bytes()
@@ -88,7 +72,7 @@ def summarize(directory, case):
             f"Image evaluation must refer to the final frozen direct fit for {key}"
         )
     if not prior_baseline:
-        spec = read("case.json")
+        spec = json.loads((prepared.parent / "来源标注/case.json").read_text())
         if (
             any(
                 spec[k] != case[k]
@@ -219,8 +203,10 @@ def summarize(directory, case):
         else ("passed" if placement["passed"] else "failed"),
         displayed_frame=worst_frame,
         displayed_frame_index=list(frames).index(worst_frame),
-        metrics=key + "/evaluation/metrics.json",
-        comparison=key + "/evaluation/" + report["comparison"],
+        metrics=os.path.relpath(root / "evaluation/metrics.json", directory),
+        comparison=os.path.relpath(
+            root / "evaluation" / report["comparison"], directory
+        ),
     )
 
 
@@ -286,7 +272,8 @@ def paired_photometry(views):
     }
 
 
-def write_overview(directory):
+def write_overview(root):
+    directory = root / "generalization/首轮汇总"
     selection = json.loads((directory / "representatives.json").read_text())["cases"]
     if len({v["capture_key"] for v in selection}) != len(selection) or len(
         {v["body_group"] for v in selection}
@@ -343,7 +330,7 @@ def write_overview(directory):
         "",
         f"{references} 辆有同一采集的 HUGSIM 原始与压缩权重，其余 {n - references} 辆以实拍和独立复核的实拍轮廓验收直接训练模型。总览展示各车型前景 PSNR 最低的留出视角，左为实拍，右为 VehicleGS。{label_counts['official_parts']} 张留出取官方部件轮廓并集，{label_counts['supplementary_silhouette']} 张由实拍框点提示 SAM 后逐图复核。完整逐帧结果见各行的指标与看板。",
         "",
-        "本批东风垃圾车的历史清单记录为 truck，表中按复核后的完整车身列为垃圾车。普通栏板货车另见[新版代表清单](generalization/representatives.json)。",
+        "本批东风垃圾车的历史清单记录为 truck，表中按复核后的完整车身列为垃圾车。普通栏板货车另见[新版代表清单](../../representatives.json)。",
         "",
         "![各车型的实拍和直训结果](overview.jpg)",
         "",

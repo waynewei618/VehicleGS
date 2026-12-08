@@ -56,6 +56,18 @@ def measured_ground(samples, dimensions, expected_bottom):
     )
 
 
+def distant_car_fragments(xyz, dimensions):
+    """Identify disconnected training returns well beyond the measured passenger-car body."""
+    from .data import vehicle_component
+
+    far = np.any(np.abs(xyz) > np.asarray(dimensions) / 2 + 0.45, axis=1)
+    if far.all():
+        return np.zeros(len(xyz), dtype=bool)
+    if far.any():
+        far &= ~vehicle_component(xyz, [xyz[~far]])
+    return far
+
+
 def finalize_geometry(prepared):
     from .data import metric_depth, points_in_world
 
@@ -132,7 +144,6 @@ def finalize_geometry(prepared):
     max_camera_err = 0.0
     max_pixel_err = 0.0
     if np.any(shift):
-        np.savez_compressed(prepared / "points.npz", xyz=xyz_new, colors=colors)
         for row in meta["train"] + meta["holdout"]:
             path = prepared / "views" / (row["frame_id"] + ".npz")
             with np.load(path) as saved:
@@ -156,11 +167,24 @@ def finalize_geometry(prepared):
                         max_pixel_err, float(np.max(abs(a[inside] - b[inside])))
                     )
             arrays["camera_to_asset"] = after
+            if "registered_camera_to_asset" in arrays:
+                arrays["registered_camera_to_asset"] = transform @ arrays["registered_camera_to_asset"]
             np.savez_compressed(path, **arrays)
     if max_camera_err > 1.0e-5 or max_pixel_err > 0.005:
         raise ValueError(
             f"Metric frame update changed RGB-D correspondence: {max_camera_err} m, {max_pixel_err} pixels"
         )
+    removed = 0
+    selection = meta.get("automatic_selection", {})
+    if meta["family"] == "car" and selection.get("camera_registration", {}).get("status") == "registered":
+        far = distant_car_fragments(xyz_new, new_dimensions)
+        removed = int(far.sum())
+        if removed:
+            xyz_new, colors = xyz_new[~far], colors[~far]
+            meta["points"] = len(xyz_new)
+            selection["distant_initialization_points_removed"] = removed
+    if np.any(shift) or removed:
+        np.savez_compressed(prepared / "points.npz", xyz=xyz_new, colors=colors)
     meta["asset_from_world"] = (
         transform @ np.asarray(meta["asset_from_world"])
     ).tolist()

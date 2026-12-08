@@ -7,11 +7,14 @@ import roadscenegs
 
 
 def main():
-    from .train import RECIPES, train
+    from ..workspace import DEFAULT_ROOT
+    from .train import RECIPES, train_candidate
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", help="来源采集键，格式为 分卷/完整采集目录")
-    parser.add_argument("--output", type=Path, required=True, help="本车空工作目录")
+    parser.add_argument(
+        "--output-root", type=Path, default=DEFAULT_ROOT, help="逐车工作根目录"
+    )
     parser.add_argument(
         "--dataset", type=Path, default=Path("/mnt/data-seagate/3DRealCar_Dataset")
     )
@@ -38,27 +41,23 @@ def main():
         / "local_assets/semantics/Mask2Former-Swin-L-Mapillary",
     )
     args = parser.parse_args()
-    if args.output.exists() and any(args.output.iterdir()):
-        parser.error("请为新重建指定空工作目录")
     if len(args.holdout) != len(set(args.holdout)) or args.front_frame in args.holdout:
         parser.error("留出帧须唯一，且与车头训练帧分开")
     if args.budget is not None and not 1000 <= args.budget <= 100000:
         parser.error("点数预算应在 1000 至 100000 之间")
-    from .data import prepare_capture
+    from .data import prepare_vehicle
 
-    prepared = args.output / "prepared"
-    prepare_capture(
+    prepared = prepare_vehicle(
+        args.output_root,
         args.dataset,
         args.capture,
-        prepared,
         anchor=args.front_frame,
-        holdout=tuple(args.holdout),
+        holdout=args.holdout,
         model_dir=args.model_dir,
         gpu=args.gpu,
     )
-    train(
-        prepared, args.output / "direct", f"cuda:{args.gpu}", args.budget, args.recipe
-    )
+    run = train_candidate(prepared, f"cuda:{args.gpu}", args.budget, args.recipe)
+    print(run)
 
 
 if __name__ == "__main__":
